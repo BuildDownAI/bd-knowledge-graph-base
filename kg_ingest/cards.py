@@ -4,7 +4,7 @@ embedding dependency here so it stays trivially testable.
 """
 from __future__ import annotations
 
-from kg_query.queries import PREFIXES
+from kg_query.queries import PREFIXES, LEARNING_SNIPPET_CHARS, strip_learning_header
 
 SNIPPET_CHARS = 400
 DOCSECTION_SNIPPET_CHARS = 1200
@@ -25,9 +25,10 @@ _LIFECYCLE_LABELS = {
 # Python: collect distinct tag labels, and take the first non-empty
 # fix/detail/description value seen for that iri.
 _LEARNING_Q = PREFIXES + """
-SELECT ?iri ?title ?tag ?fix WHERE {
+SELECT ?iri ?title ?tag ?fix ?detail WHERE {
   ?iri a kg:Learning ; dcterms:title ?title .
   OPTIONAL { ?iri kg:fix ?fix }
+  OPTIONAL { ?iri kg:detail ?detail }
   OPTIONAL { ?iri kg:tagged ?t . ?t skos:prefLabel ?tag }
 } ORDER BY ?iri
 """
@@ -139,9 +140,27 @@ def _group_by_iri(rows: list[dict], extra_field: str | None,
 
 def build_cards(store) -> list[dict]:
     cards: list[dict] = []
-    for iri, rec in _group_by_iri(store.select(_LEARNING_Q), "fix").items():
-        cards.append(_card(iri, "Learning", rec["title"],
-                           [", ".join(rec["tags"])], rec["extra"]))
+    # Inline aggregation for Learnings: needs both kg:fix and kg:detail, prefer detail.
+    _learning_by_iri: dict[str, dict] = {}
+    for r in store.select(_LEARNING_Q):
+        rec = _learning_by_iri.setdefault(r["iri"], {
+            "title": r.get("title", ""), "tags": [], "fix": "", "detail": "",
+        })
+        tag = r.get("tag")
+        if tag and tag not in rec["tags"]:
+            rec["tags"].append(tag)
+        if not rec["fix"] and r.get("fix"):
+            rec["fix"] = r["fix"]
+        if not rec["detail"] and r.get("detail"):
+            rec["detail"] = r["detail"]
+    for iri, rec in _learning_by_iri.items():
+        text = rec["detail"] if rec["detail"] else rec["fix"]
+        snip = strip_learning_header(text)[:LEARNING_SNIPPET_CHARS] if text else ""
+        tags_str = ", ".join(rec["tags"])
+        parts = ([rec["title"]] + ([tags_str] if tags_str else [])
+                 + ([snip] if snip else []))
+        cards.append({"iri": iri, "type": "Learning", "title": rec["title"],
+                      "snippet": snip, "card_text": "\n".join(parts)})
     for iri, rec in _group_by_iri(store.select(_DECISION_Q), "detail").items():
         cards.append(_card(iri, "Decision", rec["title"], [], rec["extra"]))
     for iri, rec in _group_by_iri(store.select(_VERIFICATION_Q), "fix").items():

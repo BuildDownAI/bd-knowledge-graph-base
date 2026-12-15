@@ -18,7 +18,7 @@ OUT_DIR = Path(__file__).resolve().parent.parent / "out"
 SNAP_DIR = Path(__file__).resolve().parent.parent / "snapshot"
 MODEL = "BAAI/bge-small-en-v1.5"
 DIM = 384
-CARD_FIELDS = "title + tags/labels + <=400-char snippet"
+CARD_FIELDS = "title + tags/labels + <=400-char snippet (<=1200 for Learning)"
 # Embed in fixed-size slices so peak memory is one pre-allocated output array
 # plus one batch of ONNX buffers, independent of total card count.
 # Tune here if the image memory envelope changes; 64 × bge-small is ~10 MB/batch.

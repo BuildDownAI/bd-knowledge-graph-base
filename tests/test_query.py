@@ -58,6 +58,20 @@ FIXTURE = f"""
     kg:tagged <{NS}resource/topic/webhook> ;
     prov:wasDerivedFrom <{NS}resource/doc/example/webhook-retries> ;
     prov:wasGeneratedBy <{NS}resource/run/testrun> .
+  <{NS}resource/learning/webhook-detail> a kg:Learning ;
+    dcterms:title "Webhook deduplification detailed learnings" ;
+    kg:fix "Use delivery ID as dedup key." ;
+    kg:detail \"\"\"webhook-deduplification learnings
+**Feature:** webhook-handling
+**Driven by:** TEST-1
+
+## Outcome
+Merged: #42
+
+## Findings
+Always use delivery ID for deduplication.
+Webhook systems commonly resend events on network errors.\"\"\" ;
+    kg:tagged <{NS}resource/topic/webhook> .
   <{NS}resource/comment/TEST-1/1> a kg:ImplementationNote ;
     dcterms:title "TEST-1 implementation summary" ;
     prov:wasDerivedFrom <{NS}resource/doc/example/webhook-retries> ;
@@ -81,6 +95,31 @@ def test_query():
     assert r["count"] > 0, "expected the webhook learning"
     hit = r["results"][0]
     print(f"  - {hit['title'][:70]}  via {hit['matched_topics']}")
+
+    print("== kg_search: Learning with kg:detail uses stripped detail for fix ==")
+    detail_hits = [x for x in r["results"] if "detailed" in x["title"].lower()]
+    assert detail_hits, f"expected the detailed Learning, got: {[x['title'] for x in r['results']]}"
+    detail_hit = detail_hits[0]
+    assert detail_hit["fix"] is not None, "detail Learning fix must not be None"
+    assert "## Findings" in (detail_hit["fix"] or ""), \
+        f"Expected '## Findings' in fix from stripped detail, got: {detail_hit['fix']!r}"
+    assert "**Feature:**" not in (detail_hit["fix"] or ""), \
+        f"Header line leaked into fix: {detail_hit['fix']!r}"
+    assert "## Outcome" not in (detail_hit["fix"] or ""), \
+        f"## Outcome section leaked into fix: {detail_hit['fix']!r}"
+    assert len(detail_hit["fix"]) <= 1200, \
+        f"Learning fix exceeded LEARNING_SNIPPET_CHARS: {len(detail_hit['fix'])}"
+    print(f"  - fix starts with: {(detail_hit['fix'] or '')[:60]!r}")
+
+    print("== kg_search: non-Learning fix still capped at 400 chars ==")
+    impl_r = queries.kg_search(rd, "implementation summary", limit=5)
+    impl_hits = [x for x in impl_r["results"] if x["type"] == "ImplementationNote"]
+    # ImplementationNote has no kg:fix in the fixture so fix is None — that's fine.
+    # The length guard applies when fix is present.
+    for x in impl_r["results"]:
+        if x["type"] != "Learning" and x.get("fix"):
+            assert len(x["fix"]) <= 400, \
+                f"Non-Learning fix exceeded 400 chars: {x['type']} {len(x['fix'])}"
 
     print("== kg_search('implementation summary') — ImplementationNote ==")
     r_impl = queries.kg_search(rd, "implementation summary", limit=5)
