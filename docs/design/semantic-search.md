@@ -23,7 +23,7 @@ Nodes embedded — **Learnings, Decisions, Issues** ("scope B"):
 
 | Node type | Index card = |
 |---|---|
-| `kg:Learning` | `title` + `kg:tagged` topic labels + `kg:fix` snippet (already ≤400 chars) |
+| `kg:Learning` | `title` + `kg:tagged` topic labels + lesson text from `kg:detail` (else `kg:fix`), comment header removed, ≤1,200 chars |
 | `kg:Decision` | `title` + `kg:detail` snippet (first ~400 chars) |
 | `kg:Issue` | `title` + non-lifecycle `kg:label`s + `kg:description` snippet (first ~400 chars) |
 

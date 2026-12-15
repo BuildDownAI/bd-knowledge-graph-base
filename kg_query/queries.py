@@ -5,6 +5,7 @@ Each function takes a Store and returns plain dict/list structures ready for JSO
 """
 from __future__ import annotations
 
+import re
 from collections import deque
 
 from kg_ingest.iris import KG as _KG, NAMESPACE
@@ -18,6 +19,42 @@ PREFIX dcterms: <http://purl.org/dc/terms/>
 PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
 PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
 """
+
+LEARNING_SNIPPET_CHARS = 1200
+
+_HEADER_PREFIXES = (
+    "**Feature:**", "**Driven by:**", "**PRs implemented by:**",
+    "**Planned by:**", "**Outcome:**",
+)
+
+
+def strip_learning_header(body: str) -> str:
+    """Remove boilerplate header lines from a learnings comment body.
+
+    Strips: the marker line (first line containing 'learnings'), bold metadata
+    lines (**Feature:**, **Driven by:**, etc.), and the ## Outcome section.
+    Collapses runs of blank lines and trims. Returns the original body when
+    nothing survives stripping (so a comment with no header keeps its text).
+    """
+    lines = body.split("\n")
+    out: list[str] = []
+    in_outcome = False
+    for i, line in enumerate(lines):
+        s = line.strip()
+        if i == 0 and "learnings" in s.lower():
+            continue
+        if any(s.startswith(p) for p in _HEADER_PREFIXES):
+            continue
+        if s == "## Outcome" or s.startswith("## Outcome ") or s.startswith("## Outcome\t"):
+            in_outcome = True
+            continue
+        if in_outcome and s.startswith("## "):
+            in_outcome = False
+        if in_outcome:
+            continue
+        out.append(line)
+    result = re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
+    return result if result else body.strip()
 
 
 def _lit(s: str) -> str:
@@ -67,24 +104,40 @@ def kg_search(store: Store, term: str, limit: int = 10) -> dict:
     """
     t = _lit(term.lower())
     q = PREFIXES + f"""
-    SELECT DISTINCT ?learning ?type ?title ?category ?priority ?fix ?matched WHERE {{
+    SELECT DISTINCT ?learning ?type ?title ?category ?priority ?fix ?detail ?matched WHERE {{
       {_search_match_all("learning", t)}
       OPTIONAL {{ ?learning kg:category ?category }}
       OPTIONAL {{ ?learning kg:priority ?priority }}
       OPTIONAL {{ ?learning kg:fix ?fix }}
+      OPTIONAL {{ ?learning kg:detail ?detail }}
     }} ORDER BY ?learning LIMIT {int(limit) * 6}
     """
     by_iri: dict[str, dict] = {}
+    _detail_applied: set[str] = set()
     for r in store.select(q):
         iri = r["learning"]
         type_iri = r.get("type") or ""
-        rec = by_iri.setdefault(iri, {
-            "iri": iri, "title": r.get("title", ""),
-            "type": type_iri.split("#")[-1] if type_iri else None,
-            "category": r.get("category"), "priority": r.get("priority"),
-            "fix": (r.get("fix") or "")[:400] or None,
-            "matched_topics": [],
-        })
+        is_learning = type_iri.endswith("Learning")
+        if iri not in by_iri:
+            raw_fix = r.get("fix") or ""
+            if is_learning:
+                initial_fix = (strip_learning_header(raw_fix)[:LEARNING_SNIPPET_CHARS]
+                               if raw_fix else "") or None
+            else:
+                initial_fix = raw_fix[:400] or None
+            by_iri[iri] = {
+                "iri": iri, "title": r.get("title", ""),
+                "type": type_iri.split("#")[-1] if type_iri else None,
+                "category": r.get("category"), "priority": r.get("priority"),
+                "fix": initial_fix,
+                "matched_topics": [],
+            }
+        rec = by_iri[iri]
+        if is_learning and iri not in _detail_applied:
+            detail = r.get("detail") or ""
+            if detail:
+                _detail_applied.add(iri)
+                rec["fix"] = strip_learning_header(detail)[:LEARNING_SNIPPET_CHARS] or None
         m = r.get("matched")
         if m and m not in rec["matched_topics"]:
             rec["matched_topics"].append(m)
