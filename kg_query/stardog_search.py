@@ -4,6 +4,7 @@ shapes as semantic.py and hybrid.py."""
 from __future__ import annotations
 
 import re
+from datetime import datetime, timezone
 
 from . import hybrid
 from .queries import PREFIXES, _lit, _search_match_all
@@ -47,9 +48,11 @@ def semantic_search(store, query: str, limit: int = 10) -> dict:
     return {"query": query, "model": MODEL, "count": len(results), "results": results}
 
 
-def hybrid_search(store, query: str, limit: int = 10) -> dict:
+def hybrid_search(store, query: str, limit: int = 10,
+                  now: datetime | None = None) -> dict:
     """hybrid.py's fusion in one query: RRF (k=60) over each leg's 0-based rank, where a
-    rank is a self-join count, plus the exact-identifier boost."""
+    rank is a self-join count, plus the exact-identifier boost. The recency weight is
+    applied in Python over the candidates (at most two legs of `limit`), then cut."""
     k = hybrid.RRF_K
     legs = f"""
       {{ SELECT ?iri ("semantic" AS ?leg) (1.0 / ({k} + COUNT(?o)) AS ?c) WHERE {{
@@ -68,18 +71,24 @@ def hybrid_search(store, query: str, limit: int = 10) -> dict:
         boost = f"""BIND(IF(REGEX(UCASE(CONCAT(STR(?iri), " ", COALESCE(?title, ""))), "{pattern}"),
                             {hybrid._BOOST}, 0.0) AS ?boost)"""
     rows = store.select(PREFIXES + _FTS + f"""
-    SELECT ?iri ?score ?title ?type ?snippet ?matched WHERE {{
+    SELECT ?iri ?rrf ?boost ?title ?type ?snippet ?matched ?created ?merged WHERE {{
       {{ SELECT ?iri ?rrf ?matched (SAMPLE(COALESCE(?ctitle, ?dtitle)) AS ?title)
                 (SAMPLE(COALESCE(?ctype, STRAFTER(STR(?rtype), "#"))) AS ?type)
-                (SAMPLE(COALESCE(?csnip, SUBSTR(?fix, 1, 400), "")) AS ?snippet) WHERE {{
+                (SAMPLE(COALESCE(?csnip, SUBSTR(?fix, 1, 400), "")) AS ?snippet)
+                (SAMPLE(?dcre) AS ?created) (SAMPLE(?dmerged) AS ?merged) WHERE {{
           {{ SELECT ?iri (SUM(?c) AS ?rrf) (GROUP_CONCAT(DISTINCT ?leg; separator=",") AS ?matched)
              WHERE {{ {legs} }} GROUP BY ?iri }}
           {_card_fields("iri")}
+          OPTIONAL {{ ?iri dcterms:created ?dcre }} OPTIONAL {{ ?iri kg:mergedAt ?dmerged }}
       }} GROUP BY ?iri ?rrf ?matched }}
       {boost}
-      BIND(?rrf + {"?boost" if tokens else "0.0"} AS ?score)
-    }} ORDER BY DESC(?score) ?iri LIMIT {int(limit)}""")
+    }}""")
+    now = now or datetime.now(timezone.utc)
+    scored = sorted(
+        ((hybrid.weighted_score(float(r["rrf"]), float(r.get("boost") or 0.0),
+                                r.get("created") or r.get("merged"), now), r) for r in rows),
+        key=lambda t: (-t[0], t[1]["iri"]))[:int(limit)]
     results = [{"iri": r["iri"], "type": r.get("type") or None, "title": r.get("title", ""),
-                "snippet": r.get("snippet", ""), "score": round(float(r["score"]), 4),
-                "matched_by": sorted(r["matched"].split(","))} for r in rows]
+                "snippet": r.get("snippet", ""), "score": round(score, 4),
+                "matched_by": sorted(r["matched"].split(","))} for score, r in scored]
     return {"query": query, "count": len(results), "degraded": False, "results": results}

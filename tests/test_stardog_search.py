@@ -130,7 +130,7 @@ def test_semantic_search_empty_rows():
 HYBRID_ROWS = [
     {
         "iri": "http://kg/r/1",
-        "score": "0.0323",
+        "rrf": "0.0323",
         "title": "Card one",
         "type": "Learning",
         "snippet": "Snip one",
@@ -189,6 +189,88 @@ def test_hybrid_search_empty_rows():
     result = stardog_search.hybrid_search(store, "q", limit=5)
     assert result["count"] == 0
     assert result["results"] == []
+
+
+# ---------------------------------------------------------------------------
+# recency weight (KGB-69)
+# ---------------------------------------------------------------------------
+
+from datetime import datetime, timedelta, timezone
+
+NOW = datetime(2026, 6, 1, tzinfo=timezone.utc)
+
+
+def _ago(n):
+    return (NOW - timedelta(days=n)).isoformat()
+
+
+def _row(iri, rrf="0.0164", boost=None, created=None, merged=None):
+    r = {"iri": iri, "rrf": rrf, "title": "T", "type": "Issue", "snippet": "",
+         "matched": "lexical"}
+    for k, v in (("boost", boost), ("created", created), ("merged", merged)):
+        if v is not None:
+            r[k] = v
+    return r
+
+
+def _iris(rows, limit=10, query="plain words"):
+    res = stardog_search.hybrid_search(FakeStore(rows), query, limit=limit, now=NOW)
+    return [r["iri"] for r in res["results"]], res
+
+
+def test_hybrid_newer_first_on_equal_rrf():
+    order, _ = _iris([_row("http://kg/a", created=_ago(700)),
+                      _row("http://kg/b", created=_ago(1))])
+    assert order == ["http://kg/b", "http://kg/a"]
+
+
+def test_hybrid_created_beats_merged():
+    # old created + fresh mergedAt (relabelled/merged later) must rank as old
+    order, _ = _iris([_row("http://kg/a", created=_ago(700), merged=_ago(1)),
+                      _row("http://kg/b", merged=_ago(100))])
+    assert order == ["http://kg/b", "http://kg/a"]
+
+
+def test_hybrid_merged_used_without_created():
+    order, _ = _iris([_row("http://kg/a", merged=_ago(700)), _row("http://kg/b", merged=_ago(1))])
+    assert order == ["http://kg/b", "http://kg/a"]
+
+
+def test_hybrid_tie_orders_by_iri():
+    order, _ = _iris([_row("http://kg/b"), _row("http://kg/a")])
+    assert order == ["http://kg/a", "http://kg/b"]
+
+
+def test_hybrid_old_exact_key_leads_boost_unweighted():
+    order, res = _iris([_row("http://kg/new", rrf="0.0328", created=_ago(0)),
+                        _row("http://kg/PROJ-9", rrf="0.0164", boost="1.0", created=_ago(5000))],
+                       query="PROJ-9")
+    assert order[0] == "http://kg/PROJ-9"
+    assert abs(res["results"][0]["score"] - (1.0 + 0.0164 * 0.5)) < 1e-3
+
+
+def test_hybrid_undated_keeps_rrf_and_unparsable():
+    _, res = _iris([_row("http://kg/doc"), _row("http://kg/bad", created="nonsense")])
+    assert [r["score"] for r in res["results"]] == [0.0164, 0.0164]
+
+
+def test_hybrid_cut_to_limit_after_weighting():
+    order, res = _iris([_row("http://kg/old", rrf="0.0164", created=_ago(5000)),
+                        _row("http://kg/new", rrf="0.0160", created=_ago(0))], limit=1)
+    assert order == ["http://kg/new"] and res["count"] == 1
+    assert set(res["results"][0]) == {"iri", "type", "title", "snippet", "score", "matched_by"}
+
+
+def test_hybrid_sparql_has_sampled_optional_dates_and_no_outer_limit():
+    store = FakeStore([])
+    stardog_search.hybrid_search(store, "bump", limit=5)
+    q = store.queries[0]
+    assert "OPTIONAL { ?iri dcterms:created ?dcre }" in q
+    assert "OPTIONAL { ?iri kg:mergedAt ?dmerged }" in q
+    assert "SAMPLE(?dcre)" in q and "SAMPLE(?dmerged)" in q
+    assert "dcterms:modified" not in q
+    assert q.rstrip().endswith("}")  # no trailing LIMIT after the outer WHERE
+    assert q.count("LIMIT") == 2  # only the two lexical subqueries
 
 
 # ---------------------------------------------------------------------------
@@ -384,7 +466,7 @@ def test_server_hybrid_search_dispatches_for_stardog_run(monkeypatch):
             pass
 
         def select(self, sparql: str) -> list[dict]:
-            return [{"iri": "http://kg/1", "score": "0.03",
+            return [{"iri": "http://kg/1", "rrf": "0.03",
                      "title": "T", "type": "Learning",
                      "snippet": "S", "matched": "lexical"}]
 
@@ -454,6 +536,14 @@ if __name__ == "__main__":
         test_hybrid_search_matched_by_sorted,
         test_hybrid_search_score_rounded,
         test_hybrid_search_empty_rows,
+        test_hybrid_newer_first_on_equal_rrf,
+        test_hybrid_created_beats_merged,
+        test_hybrid_merged_used_without_created,
+        test_hybrid_tie_orders_by_iri,
+        test_hybrid_old_exact_key_leads_boost_unweighted,
+        test_hybrid_undated_keeps_rrf_and_unparsable,
+        test_hybrid_cut_to_limit_after_weighting,
+        test_hybrid_sparql_has_sampled_optional_dates_and_no_outer_limit,
         test_identifier_token_produces_regex_boost,
         test_no_identifier_token_no_regex,
         test_screaming_snake_produces_boost,

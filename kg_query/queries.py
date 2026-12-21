@@ -69,6 +69,30 @@ def _iri(s: str) -> str:
     return f"<{s}>"
 
 
+def node_dates(store: Store, iris: list[str]) -> dict[str, str]:
+    """iri -> its date: `dcterms:created`, else `kg:mergedAt`. One query for all `iris`;
+    undated nodes are absent. With several values the earliest wins (deterministic)."""
+    iris = [i for i in iris if i.startswith(("http://", "https://"))]
+    if not iris:
+        return {}
+    values = " ".join(_iri(i) for i in iris)
+    rows = store.select(PREFIXES + f"""
+    SELECT ?n ?created ?merged WHERE {{
+      {{ VALUES ?n {{ {values} }} ?n dcterms:created ?created }}
+      UNION
+      {{ VALUES ?n {{ {values} }} ?n kg:mergedAt ?merged }}
+    }}""")
+    created: dict[str, str] = {}
+    merged: dict[str, str] = {}
+    for r in rows:
+        for col, acc in (("created", created), ("merged", merged)):
+            v = r.get(col)
+            if v:
+                v = str(v)
+                acc[r["n"]] = min(v, acc[r["n"]]) if r["n"] in acc else v
+    return {**merged, **created}
+
+
 def _search_match(node: str, t: str, v: str = "") -> str:
     """kg_search's match: ?{node} is a searchable node whose topic or title contains `t`
     (lowercased, escaped). Binds ?{v}type, ?{v}title, ?{v}tlabel and ?{v}matched; `v`
