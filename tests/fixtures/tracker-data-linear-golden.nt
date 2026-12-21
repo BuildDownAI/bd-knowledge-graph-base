@@ -1,3 +1,4 @@
+<https://example.org/kg/resource/comment/TEST-1/0> <http://purl.org/dc/terms/created> "2026-11-03T10:15:00Z"^^<http://www.w3.org/2001/XMLSchema#dateTime> .
 <https://example.org/kg/resource/comment/TEST-1/0> <http://purl.org/dc/terms/title> "TEST-1 build-up learnings — Build-up learning: cache TTL should be configurable"^^<http://www.w3.org/2001/XMLSchema#string> .
 <https://example.org/kg/resource/comment/TEST-1/0> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.org/kg/onto#Learning> .
 <https://example.org/kg/resource/comment/TEST-1/0> <http://www.w3.org/ns/prov#wasAttributedTo> <https://example.org/kg/resource/person/alice> .
@@ -103,6 +104,7 @@
 <https://example.org/kg/resource/issue/TEST-12> <https://example.org/kg/onto#tagged> <https://example.org/kg/resource/topic/snapshot> .
 <https://example.org/kg/resource/issue/TEST-12> <https://example.org/kg/onto#trackerKey> "TEST-12" .
 <https://example.org/kg/resource/issue/TEST-12> <https://example.org/kg/onto#trackerTeam> "TEST" .
+<https://example.org/kg/resource/issue/TEST-1> <http://purl.org/dc/terms/created> "2026-11-03T09:30:00Z"^^<http://www.w3.org/2001/XMLSchema#dateTime> .
 <https://example.org/kg/resource/issue/TEST-1> <http://purl.org/dc/terms/title> "Build-up learning: cache TTL should be configurable" .
 <https://example.org/kg/resource/issue/TEST-1> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://example.org/kg/onto#Issue> .
 <https://example.org/kg/resource/issue/TEST-1> <http://www.w3.org/2000/01/rdf-schema#label> "TEST-1" .
