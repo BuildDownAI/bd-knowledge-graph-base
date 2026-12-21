@@ -166,6 +166,8 @@ integer caps (still reported as `prs_omitted_reason`) and `0` skips PRs. The lis
 from one `gh api --paginate` call. gh joins the pages into a single JSON array, so
 `pr_pages_fetched` is computed as `ceil(prs_total / 100)`. Every PR node also gets
 `dcterms:created` from REST `created_at`.
+Tracker issues and tracker comments get `dcterms:created` from the export's `createdAt`
+(skipped when missing or unparsable), so search can weight them by recency.
 
 **Cost and the PR cache**: all ~3,700 PRs of ten repos cost about 3,900 of the 5,000
 hourly GraphQL points, so fetching everything on every refresh would reach the limit as
