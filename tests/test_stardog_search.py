@@ -8,6 +8,7 @@ Run: PYTHONPATH=. ./.venv/bin/python -m pytest tests/test_stardog_search.py -v
 from __future__ import annotations
 
 import tempfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from kg_query import stardog_search
@@ -194,8 +195,6 @@ def test_hybrid_search_empty_rows():
 # ---------------------------------------------------------------------------
 # recency weight (KGB-69)
 # ---------------------------------------------------------------------------
-
-from datetime import datetime, timedelta, timezone
 
 NOW = datetime(2026, 6, 1, tzinfo=timezone.utc)
 
