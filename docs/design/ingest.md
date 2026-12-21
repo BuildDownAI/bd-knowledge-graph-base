@@ -38,6 +38,8 @@ not two disconnected lists.
 Each run creates an empty `Dataset()`, re-reads every source, and **overwrites**
 `out/graph.trig` (`cli.py`). There is no "what changed since last run" diff.
 
+The graph is still rebuilt in full; only the PR detail fetch (§ 4a) uses a cache.
+
 This is intentional. It works because **every node IRI is derived
 deterministically from a stable key** — issue identifier, commit SHA, PR number,
 `comment(issue, index)`. So a rebuild lands on the *same* nodes every time: no
@@ -158,6 +160,40 @@ answer: when `data.repository` is present the per-alias null check runs against 
 only the null aliases become errors; when no usable data is found, each PR in the batch is
 re-fetched with its own single-alias query so at most one failed PR contributes one error.
 The same `_has_rate_limit_error` / 10 % threshold / `PRCommentsIncomplete` rule applies.
+
+**No default cap**: `--max-prs` defaults to none, so every pull request is ingested; an
+integer caps (still reported as `prs_omitted_reason`) and `0` skips PRs. The list comes
+from one `gh api --paginate` call. gh joins the pages into a single JSON array, so
+`pr_pages_fetched` is computed as `ceil(prs_total / 100)`. Every PR node also gets
+`dcterms:created` from REST `created_at`.
+
+**Cost and the PR cache**: all ~3,700 PRs of ten repos cost about 3,900 of the 5,000
+hourly GraphQL points, so fetching everything on every refresh would reach the limit as
+the repos grow. `--pr-cache FILE` (on `main` and `refresh`) points to a gzip JSON file:
+
+```json
+{"version": 1, "repos": {"<owner/name>": {"<pr number>": {"updated_at": "<REST updated_at>",
+ "detail": {"comments": [], "review_comments": [], "reviews": [], "thread_states": {"<comment id>": "open"}}}}}}
+```
+
+`detail` is the dict `_map_pr_node` returns. `_PR_CACHE_VERSION` (beside `_map_pr_node`)
+must change whenever that dict, `_build_pr_graphql_field`, `_MAX_PR_COMMENTS` or
+`_MAX_PR_REVIEW_ITEMS` changes. A missing, unreadable, malformed or other-version file logs
+`KG_PR_CACHE: ignored (<reason>)` and the run fetches all details (the cache only saves
+cost and never fails a refresh); a loaded one logs `KG_PR_CACHE: loaded <n> PRs`.
+
+**Refetch rule**: a PR's details are fetched when it is not in the cache, its `updated_at`
+differs, or its REST `state` is `open`; every other PR uses the cached `detail`. Open PRs
+are always fetched because a change that does not move `updated_at` must not stay stale.
+Accepted limit: a change that does not move `updated_at` on a merged or closed PR (for
+example a thread resolved after the merge) stays as cached; delete the cache file to force a
+cold run. Stats per repo: `pr_details_fetched` and `pr_details_cached`.
+
+**Cache output**: `ai-output/pr-cache.json.gz` is written by the same `finally` block as
+`source-results.json`, so a failed run (for example `PRCommentsIncomplete` on a rate limit)
+keeps every detail it fetched. It holds the entries of earlier runs plus the new ones. A PR
+whose fetch failed (`_fetch_pr_details_batch` reports its number) is left out, also when an
+older entry exists, so the next run fetches it again.
 
 The REST pull request list call (`pulls?state=all&per_page=100`) is kept. `merged_at`,
 `merge_commit_sha`, and `base.ref` come from it.

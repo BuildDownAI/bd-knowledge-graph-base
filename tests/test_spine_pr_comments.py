@@ -427,7 +427,7 @@ def test_cli_exits_nonzero(repo: Path) -> None:
 
 
 def test_pagination(repo: Path) -> None:
-    """A fake gh returning 210 PRs across 2 pages gives prs > 200 and pr_pages_fetched >= 2."""
+    """A fake gh returning 210 PRs across 2 pages gives prs > 200 and pr_pages_fetched == ceil(210 / 100) == 3."""
     from rdflib import Graph
 
     with tempfile.TemporaryDirectory() as d:
@@ -442,8 +442,8 @@ def test_pagination(repo: Path) -> None:
             stats = add_spine(g, repo, "test-org/repo", max_commits=None, max_prs=999)
 
     assert stats["prs"] > 200, f"Expected prs > 200, got {stats['prs']}"
-    assert stats.get("pr_pages_fetched", 0) >= 2, (
-        f"Expected pr_pages_fetched >= 2, got {stats.get('pr_pages_fetched')}"
+    assert stats.get("pr_pages_fetched") == 3, (
+        f"Expected pr_pages_fetched == 3, got {stats.get('pr_pages_fetched')}"
     )
     print(f"PASS: pagination: prs={stats['prs']}, pr_pages_fetched={stats['pr_pages_fetched']}")
 

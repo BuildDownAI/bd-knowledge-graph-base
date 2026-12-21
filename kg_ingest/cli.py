@@ -1,7 +1,7 @@
 """Build the graph, serialize named graphs (TriG), SHACL-validate, demo SPARQL.
 
 Usage:
-  python -m kg_ingest.cli --repo /path/to/your-project [--max-commits 0] [--max-prs 200]
+  python -m kg_ingest.cli --repo /path/to/your-project [--max-commits 0] [--max-prs N] [--pr-cache FILE]
                           [--tracker]   # also ingest Linear issues (needs LINEAR_API_KEY)
 """
 from __future__ import annotations
@@ -286,8 +286,11 @@ def main(argv=None) -> int:
                     help="owner/name for the source repo (default: sources.yml code_repo.slug)")
     ap.add_argument("--max-commits", type=int, default=0,
                     help="cap commit ingest (0 = all)")
-    ap.add_argument("--max-prs", type=int, default=200,
-                    help="cap PR ingest (0 = skip PRs)")
+    ap.add_argument("--max-prs", type=int, default=None,
+                    help="cap PR ingest (default: no cap; 0 = skip PRs)")
+    ap.add_argument("--pr-cache", default=None, metavar="FILE",
+                    help="gzip JSON cache of PR details: only new, changed or open PRs are "
+                         "fetched again; the updated cache is written to ai-output/pr-cache.json.gz")
     ap.add_argument("--tracker", action="store_true",
                     help="also ingest tracker (Linear) issues from sources.yml "
                          "(requires LINEAR_API_KEY in the environment)")
@@ -325,6 +328,9 @@ def main(argv=None) -> int:
     _ai_out = OUT_DIR.parent / "ai-output"
     _ai_out.mkdir(exist_ok=True)
     results: list[dict] = []
+    # One dict for all repos; add_spine updates it in place, so the finally block
+    # below writes what was fetched even when the run fails.
+    pr_cache: dict = spine.load_pr_cache(args.pr_cache) if args.pr_cache else {}
     _spine_incomplete = False
     # Dedup guard: track which slugs have been ingested (slug -> first source label)
     _ingested_slugs: dict[str, str] = {}
@@ -339,7 +345,7 @@ def main(argv=None) -> int:
         print("== spine ingest ==")
         try:
             s_stats = spine.add_spine(spine_g, repo_path, args.repo_slug,
-                                      max_commits=max_commits, max_prs=args.max_prs,
+                                      max_commits=max_commits, max_prs=args.max_prs, pr_cache=pr_cache,
                                       docs_url=_code_repo_cfg.get("docs_url"),
                                       doc_exclude=_code_repo_cfg.get("doc_exclude"),
                                       history_branch=_code_repo_cfg.get("branch"))
@@ -499,7 +505,7 @@ def main(argv=None) -> int:
                 print(f"== secondary spine ingest: {sec_slug} ({sec_path}) ==")
                 try:
                     ss = spine.add_spine(spine_g, sec_path, sec_slug,
-                                         max_commits=max_commits, max_prs=args.max_prs,
+                                         max_commits=max_commits, max_prs=args.max_prs, pr_cache=pr_cache,
                                          docs_url=entry.get("docs_url"),
                                          doc_exclude=entry.get("doc_exclude"),
                                          history_branch=entry.get("branch"))
@@ -550,7 +556,7 @@ def main(argv=None) -> int:
                 print(f"== self-ingest: {self_slug} ({self_root}) ==")
                 try:
                     ss = spine.add_spine(spine_g, self_root, self_slug,
-                                         max_commits=max_commits, max_prs=args.max_prs)
+                                         max_commits=max_commits, max_prs=args.max_prs, pr_cache=pr_cache)
                     for k, v in ss.items():
                         print(f"   {k}: {v}")
                     self_fp = iris.content_hash(f"self:{self_slug}")
@@ -641,6 +647,12 @@ def main(argv=None) -> int:
         results.append({"source": "ingest:*", "kind": "ingest", "status": "failed", "reason": str(exc), "counts": {}})
         raise
     finally:
+        # First: a failure while writing the results must not lose the fetched PR details.
+        if args.pr_cache or args.max_prs != 0:  # written whenever PR ingest ran
+            try:
+                spine.save_pr_cache(_ai_out / "pr-cache.json.gz", pr_cache)
+            except Exception as cache_exc:  # never mask the run's own outcome
+                print(f"KG_PR_CACHE: not written ({type(cache_exc).__name__}: {str(cache_exc)[:120]})")
         (_ai_out / "source-results.json").write_text(
             json.dumps(results, indent=2), encoding="utf-8"
         )
@@ -728,7 +740,9 @@ def refresh(argv=None) -> int:
     ap.add_argument("--no-docs-sites", dest="docs_sites", action="store_false", default=True,
                     help="skip the docs_sites crawl (e.g. offline / CI unit tests)")
     ap.add_argument("--pipeline-ver", default="0.1.0", help=argparse.SUPPRESS)
-    ap.add_argument("--max-prs", type=int, default=200, help=argparse.SUPPRESS)
+    ap.add_argument("--max-prs", type=int, default=None, help=argparse.SUPPRESS)
+    ap.add_argument("--pr-cache", default=None, metavar="FILE",
+                    help="gzip JSON cache of PR details (passed on to the build)")
     ap.add_argument("--max-commits", type=int, default=0, help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
 
@@ -740,9 +754,12 @@ def refresh(argv=None) -> int:
         "--repo", args.code_repo,
         "--repo-slug", repo_slug,
         "--pipeline-ver", args.pipeline_ver,
-        "--max-prs", str(args.max_prs),
         "--max-commits", str(args.max_commits),
     ]
+    if args.max_prs is not None:
+        build_argv += ["--max-prs", str(args.max_prs)]
+    if args.pr_cache:
+        build_argv += ["--pr-cache", args.pr_cache]
     if args.tracker_data:
         build_argv += ["--tracker-data", args.tracker_data]
     if args.repos_root:
