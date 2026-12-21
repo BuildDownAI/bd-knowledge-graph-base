@@ -6,6 +6,9 @@ emitting RDF into the spine named graph. Re-derivable: same repo state -> same t
 from __future__ import annotations
 
 import fnmatch
+import gzip
+import math
+import os
 from datetime import datetime
 import json
 import re
@@ -274,6 +277,84 @@ def _build_pr_graphql_field(n: int) -> str:
     )
 
 
+# Version of the PR cache file. Bump it whenever the dict _map_pr_node returns,
+# _build_pr_graphql_field, _MAX_PR_COMMENTS or _MAX_PR_REVIEW_ITEMS changes, so an
+# old cache is never misread.
+_PR_CACHE_VERSION = 1
+
+
+def _valid_pr_detail(d: Any) -> bool:
+    return (
+        isinstance(d, dict)
+        and all(isinstance(d.get(k), list) for k in ("comments", "review_comments", "reviews"))
+        and isinstance(d.get("thread_states"), dict)
+    )
+
+
+def load_pr_cache(path: str | Path) -> dict[str, dict[int, dict]]:
+    """Load the PR cache: {repo slug: {pr number: {"updated_at", "detail"}}}.
+
+    Never raises: a missing, unreadable, malformed or other-version file logs
+    `KG_PR_CACHE: ignored (<reason>)` and returns {} (the run then fetches all details).
+    """
+    try:
+        with gzip.open(path, "rt", encoding="utf-8") as fh:
+            raw = json.load(fh)
+        if not isinstance(raw, dict) or raw.get("version") != _PR_CACHE_VERSION:
+            version = raw.get("version") if isinstance(raw, dict) else None
+            print(f"KG_PR_CACHE: ignored (version {version!r}, want {_PR_CACHE_VERSION})")
+            return {}
+        cache: dict[str, dict[int, dict]] = {}
+        total = 0
+        for slug, prs in raw["repos"].items():
+            entries: dict[int, dict] = {}
+            for num, entry in prs.items():
+                detail = entry["detail"]
+                if not isinstance(entry["updated_at"], str) or not _valid_pr_detail(detail):
+                    raise ValueError(f"malformed entry {slug}#{num}")
+                entries[int(num)] = {
+                    "updated_at": entry["updated_at"],
+                    "detail": {
+                        "comments": detail["comments"],
+                        "review_comments": detail["review_comments"],
+                        "reviews": detail["reviews"],
+                        "thread_states": {int(k): v for k, v in detail["thread_states"].items()},
+                    },
+                }
+            cache[str(slug)] = entries
+            total += len(entries)
+    except Exception as exc:  # the cache only saves cost; it must never fail a refresh
+        print(f"KG_PR_CACHE: ignored ({type(exc).__name__}: {str(exc)[:120]})")
+        return {}
+    print(f"KG_PR_CACHE: loaded {total} PRs")
+    return cache
+
+
+def save_pr_cache(path: str | Path, cache: dict[str, dict[int, dict]]) -> None:
+    """Write the PR cache as gzip JSON (temp file, then rename)."""
+    path = Path(path)
+    payload = {
+        "version": _PR_CACHE_VERSION,
+        "repos": {
+            slug: {
+                str(n): {
+                    "updated_at": e["updated_at"],
+                    "detail": {
+                        **e["detail"],
+                        "thread_states": {str(k): v for k, v in e["detail"]["thread_states"].items()},
+                    },
+                }
+                for n, e in sorted(prs.items())
+            }
+            for slug, prs in sorted(cache.items())
+        },
+    }
+    tmp = path.with_name(path.name + ".tmp")
+    with gzip.open(tmp, "wt", encoding="utf-8") as fh:
+        json.dump(payload, fh)
+    os.replace(tmp, path)
+
+
 def _map_pr_node(pr_node: dict, n: int) -> dict:
     """Map a GraphQL PR node to {comments, review_comments, reviews, thread_states}."""
     comments = [
@@ -364,6 +445,7 @@ def _map_pr_node(pr_node: dict, n: int) -> dict:
 def _fetch_single_pr(
     repo_path: Path, owner: str, repo_name: str, n: int,
     result: dict[int, dict], _pr_errors: list[str], _empty: dict,
+    failed: set[int] | None = None,
 ) -> None:
     """Fetch one PR via its own single-alias GraphQL query; updates result and _pr_errors in place."""
     single_query = (
@@ -385,21 +467,26 @@ def _fetch_single_pr(
         if pr_node is None:
             _pr_errors.append(f"null alias pr{n} in single-query response")
             result[n] = dict(_empty)
+            if failed is not None:
+                failed.add(n)
         else:
             result[n] = _map_pr_node(pr_node, n)
     except (subprocess.CalledProcessError, FileNotFoundError, json.JSONDecodeError) as exc:
         err_text = (getattr(exc, "stderr", None) or str(exc))[:300]
         _pr_errors.append(err_text)
         result[n] = dict(_empty)
+        if failed is not None:
+            failed.add(n)
 
 
 def _fetch_pr_details_batch(
     repo_path: Path, repo_slug: str, pr_numbers: list[int],
-    _pr_errors: list[str],
+    _pr_errors: list[str], failed: set[int] | None = None,
 ) -> dict[int, dict]:
     """Fetch comments, reviews, and review threads for up to _PR_DETAIL_BATCH PRs per GraphQL call.
 
     Returns {pr_number: {comments, review_comments, reviews, thread_states}}.
+    Numbers of PRs whose fetch failed (they get an empty detail) are added to `failed`.
     Rate-limit errors add one entry per PR to _pr_errors (no single queries).
     Non-rate-limit errors attempt partial-data recovery from exc.stdout, then fall back to
     individual single-alias queries so only genuinely failed PRs contribute an error.
@@ -434,6 +521,8 @@ def _fetch_pr_details_batch(
                 for n in batch:
                     _pr_errors.append(err_text)
                     result[n] = dict(_empty)
+                    if failed is not None:
+                        failed.add(n)
                 continue
             # Non-rate-limit: try to recover partial data from stdout before falling back.
             try:
@@ -445,11 +534,11 @@ def _fetch_pr_details_batch(
                 pass
             if repo_data is None:
                 for n in batch:
-                    _fetch_single_pr(repo_path, owner, repo_name, n, result, _pr_errors, _empty)
+                    _fetch_single_pr(repo_path, owner, repo_name, n, result, _pr_errors, _empty, failed)
                 continue
         except (FileNotFoundError, json.JSONDecodeError):
             for n in batch:
-                _fetch_single_pr(repo_path, owner, repo_name, n, result, _pr_errors, _empty)
+                _fetch_single_pr(repo_path, owner, repo_name, n, result, _pr_errors, _empty, failed)
             continue
 
         for n in batch:
@@ -457,6 +546,8 @@ def _fetch_pr_details_batch(
             if pr_node is None:
                 _pr_errors.append(f"null alias pr{n} in GraphQL response")
                 result[n] = dict(_empty)
+                if failed is not None:
+                    failed.add(n)
                 continue
             result[n] = _map_pr_node(pr_node, n)
 
@@ -575,12 +666,16 @@ def _link_tracker(g: Graph, node: URIRef, text: str, stats: dict) -> None:
 
 
 def add_spine(g: Graph, repo_path: Path, repo_slug: str,
-              max_commits: int | None = 500, max_prs: int = 60,
+              max_commits: int | None = 500, max_prs: int | None = None,
               docs_url: str | None = None,
               doc_exclude: list[str] | None = None,
               pipeline_ver: str = "0.1.0",
-              history_branch: str | None = None) -> dict:
-    """Populate `g` with spine triples. Returns a stats dict (with any caps applied)."""
+              history_branch: str | None = None,
+              pr_cache: dict[str, dict[int, dict]] | None = None) -> dict:
+    """Populate `g` with spine triples. Returns a stats dict (with any caps applied).
+
+    max_prs: None = all PRs, an int caps, 0 skips PRs. `pr_cache` (all repos, keyed by slug)
+    is updated in place with every PR detail that was fetched successfully."""
     _bind(g)
     repo_path = Path(repo_path)
     stats: dict[str, Any] = {"files": 0, "commits": 0, "people": 0, "prs": 0,
@@ -689,7 +784,7 @@ def add_spine(g: Graph, repo_path: Path, repo_slug: str,
                 stats["last_commit_date"] = adate
 
     # --- pull requests (via gh REST API, paginated) ---
-    if max_prs:
+    if max_prs != 0:
         _pr_run_id = iris.stable_run_id(pipeline_ver, repo_slug + ":pr-comments")
         _pr_run = _pr_comment_run_node(g, _pr_run_id, pipeline_ver)
         _pr_errors: list[str] = []
@@ -699,18 +794,39 @@ def add_spine(g: Graph, repo_path: Path, repo_slug: str,
                  f"repos/{repo_slug}/pulls?state=all&per_page=100"],
                 cwd=str(repo_path),
             )
-            all_prs, pr_pages = _parse_paginated_json(raw)
+            all_prs, _ = _parse_paginated_json(raw)
             stats["prs_total"] = len(all_prs)
-            stats["pr_pages_fetched"] = pr_pages
-            prs_to_ingest = all_prs[:max_prs]
+            stats["pr_pages_fetched"] = math.ceil(len(all_prs) / 100)
+            prs_to_ingest = all_prs if max_prs is None else all_prs[:max_prs]
             omitted = len(all_prs) - len(prs_to_ingest)
             if omitted > 0:
                 stats["prs_omitted_reason"] = f"capped at {max_prs} (fetched {len(all_prs)} total)"
 
-            pr_numbers_to_fetch = [pr["number"] for pr in prs_to_ingest]
-            pr_details = _fetch_pr_details_batch(
-                repo_path, repo_slug, pr_numbers_to_fetch, _pr_errors
+            repo_cache = pr_cache.setdefault(repo_slug, {}) if pr_cache is not None else {}
+            pr_numbers_to_fetch: list[int] = []
+            pr_details: dict[int, dict] = {}
+            for pr in prs_to_ingest:
+                entry = repo_cache.get(pr["number"])
+                if (entry is None or entry["updated_at"] != pr.get("updated_at")
+                        or pr.get("state") == "open"):
+                    pr_numbers_to_fetch.append(pr["number"])
+                else:
+                    pr_details[pr["number"]] = entry["detail"]
+            stats["pr_details_fetched"] = len(pr_numbers_to_fetch)
+            stats["pr_details_cached"] = len(pr_details)
+            _failed: set[int] = set()
+            fetched = _fetch_pr_details_batch(
+                repo_path, repo_slug, pr_numbers_to_fetch, _pr_errors, _failed
             )
+            pr_details.update(fetched)
+            # Record what was fetched now, before anything below can raise.
+            if pr_cache is not None:
+                updated_at = {pr["number"]: pr.get("updated_at") for pr in prs_to_ingest}
+                for n, detail in fetched.items():
+                    if n in _failed or not updated_at.get(n):
+                        repo_cache.pop(n, None)
+                    else:
+                        repo_cache[n] = {"updated_at": updated_at[n], "detail": detail}
 
             _empty_detail: dict = {
                 "comments": [], "review_comments": [], "reviews": [], "thread_states": {}
@@ -721,6 +837,8 @@ def add_spine(g: Graph, repo_path: Path, repo_slug: str,
                 g.add((pnode, RDF.type, KG.PullRequest))
                 g.add((pnode, KG.number, Literal(pr["number"], datatype=XSD.integer)))
                 g.add((pnode, DCTERMS.title, Literal(pr.get("title") or "")))
+                if pr.get("created_at"):
+                    g.add((pnode, DCTERMS.created, Literal(pr["created_at"], datatype=XSD.dateTime)))
 
                 # REST API: state "open"/"closed"; merged PRs are "closed" with merged_at set
                 merged_at = pr.get("merged_at")

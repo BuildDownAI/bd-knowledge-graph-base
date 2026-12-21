@@ -84,7 +84,9 @@ Every `kg:PullRequest` node now carries:
 
 ### PR ingest cap and stats (KGB-42)
 
-PR ingest pages past the previous 200-record silent cap using `gh api --paginate`. A `--max-prs` cap is still enforced, but it is now **reported**: the stats include `prs_total`, `prs_ingested`, and `prs_omitted_reason` when any PRs were dropped.
+PR ingest has **no default cap**: it lists every pull request with `gh api --paginate`. `--max-prs N` caps it (`0` skips PRs); a cap is **reported** in the stats (`prs_total`, `prs_ingested`, and `prs_omitted_reason` when any PRs were dropped). `pr_pages_fetched` is `ceil(prs_total / 100)`.
+
+Fetching the comments, reviews and review threads of every PR costs GraphQL points, so `--pr-cache FILE` (also accepted by `refresh`) reads a gzip JSON cache of earlier PR details. Only a PR that is new to the cache, whose REST `updated_at` changed, or that is still open is fetched again; the rest reuse the cached detail, and the graph is the same with or without the cache. The updated cache is written to `ai-output/pr-cache.json.gz`, also when a run fails, and leaves out any PR whose fetch failed. A missing, unreadable or other-version cache logs `KG_PR_CACHE: ignored (<reason>)` and the run fetches all details. Stats per repo: `pr_details_fetched` and `pr_details_cached`. Each PR node also carries `dcterms:created` (REST `created_at`).
 
 Repos listed more than once across `code_repo`, `secondary_repos`, and `self_ingest` are deduplicated by slug: the first occurrence wins and repeats are recorded in `ai-output/source-results.json` as `skipped` with reason `duplicate of <first source>`.
 
