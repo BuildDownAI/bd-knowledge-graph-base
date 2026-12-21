@@ -1,7 +1,7 @@
 """Build the graph, serialize named graphs (TriG), SHACL-validate, demo SPARQL.
 
 Usage:
-  python -m kg_ingest.cli --repo /path/to/your-project [--max-commits 0] [--max-prs 200] [--pr-cache FILE]
+  python -m kg_ingest.cli --repo /path/to/your-project [--max-commits 0] [--max-prs N] [--pr-cache FILE]
                           [--tracker]   # also ingest Linear issues (needs LINEAR_API_KEY)
 """
 from __future__ import annotations
@@ -330,7 +330,7 @@ def main(argv=None) -> int:
     results: list[dict] = []
     # One dict for all repos; add_spine updates it in place, so the finally block
     # below writes what was fetched even when the run fails.
-    pr_cache: dict | None = spine.load_pr_cache(args.pr_cache) if args.pr_cache else None
+    pr_cache: dict = spine.load_pr_cache(args.pr_cache) if args.pr_cache else {}
     _spine_incomplete = False
     # Dedup guard: track which slugs have been ingested (slug -> first source label)
     _ingested_slugs: dict[str, str] = {}
@@ -648,7 +648,7 @@ def main(argv=None) -> int:
         raise
     finally:
         # First: a failure while writing the results must not lose the fetched PR details.
-        if pr_cache is not None:
+        if args.pr_cache or args.max_prs != 0:  # written whenever PR ingest ran
             try:
                 spine.save_pr_cache(_ai_out / "pr-cache.json.gz", pr_cache)
             except Exception as cache_exc:  # never mask the run's own outcome

@@ -11,7 +11,6 @@ import contextlib
 import gzip
 import io
 import json
-import os
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -290,14 +289,28 @@ def test_cache_file_written_and_failed_pr_left_out(env):
     print("PASS: pr-cache.json.gz written (also on failure); failed PR left out")
 
 
-def test_cache_written_when_run_raises(env):
+def test_cache_written_without_pr_cache_flag(env):
     env.set([_pr(1), _pr(2)])
     from kg_ingest import cli
+    out_dir = env.tmp / "out"
+    out_dir.mkdir(exist_ok=True)
+    with _with_fake_gh(env.bin), \
+            patch.object(cli, "OUT_DIR", out_dir), \
+            patch.object(cli, "SNAP_DIR", out_dir / "snap"), \
+            patch("kg_ingest.snapshot.write_snapshot", return_value={"part_files": 0}), \
+            contextlib.redirect_stdout(io.StringIO()):
+        cli.main(["--repo", str(env.repo), "--repo-slug", SLUG])
+    written = out_dir.parent / "ai-output" / "pr-cache.json.gz"
+    assert written.exists() and sorted(_read(written)) == ["1", "2"]
+    print("PASS: cache written with no --pr-cache")
 
+
+def test_cache_written_when_run_raises(env):
+    env.set([_pr(1), _pr(2)])
     real = spine.add_spine
 
     def boom(g, path, slug, **kw):
-        stats = real(g, path, slug, **kw)
+        real(g, path, slug, **kw)
         raise RuntimeError("later failure")
 
     with patch.object(spine, "add_spine", boom):
