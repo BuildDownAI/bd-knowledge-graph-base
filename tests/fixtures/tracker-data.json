@@ -1,12 +1,14 @@
 [
   {
     "identifier": "TEST-1",
+    "createdAt": "2026-11-03T09:30:00Z",
     "title": "Build-up learning: cache TTL should be configurable",
     "comments": {
       "nodes": [
         {
           "body": "# ai-implement-build-up-learnings\n\nFeature: cache TTL configuration\n\nThe build-up phase revealed that the cache TTL needs to be configurable per endpoint. We initially hard-coded 60 seconds but production traffic showed we need per-endpoint control. The fix is a YAML key `cache_ttl_seconds` per route.",
-          "user": {"name": "alice"}
+          "user": {"name": "alice"},
+          "createdAt": "2026-11-03T10:15:00Z"
         },
         {
           "body": "lgtm",
