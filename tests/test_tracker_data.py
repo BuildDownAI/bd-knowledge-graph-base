@@ -441,3 +441,33 @@ def test_refresh_subcommand(snapshot_sources_backup):
     else:
         print("PASS: refresh --repos-root exits 0 (sources.yml declares no secondary_repos; skip-line check not applicable)")
     shutil.rmtree(_empty_root, ignore_errors=True)
+
+
+def _run_refresh_in_process(extra_argv):
+    """Run cli.refresh with cli.main patched; return the argv refresh passed to main."""
+    from kg_ingest import cli
+    seen = {}
+
+    def fake_main(argv):
+        seen["argv"] = list(argv)
+        return 0
+
+    with unittest.mock.patch.object(cli, "main", fake_main), \
+            unittest.mock.patch.object(cli, "_refresh_stats", return_value={}), \
+            contextlib.redirect_stdout(io.StringIO()):
+        rc = cli.refresh(["--code-repo", "/tmp/x"] + extra_argv)
+    check("refresh in-process: returns main's exit code", rc, 0)
+    return seen["argv"]
+
+
+def test_refresh_max_prs_and_pr_cache_passthrough():
+    argv = _run_refresh_in_process([])
+    check("refresh without --max-prs passes no --max-prs", "--max-prs" in argv, False)
+    check("refresh without --pr-cache passes no --pr-cache", "--pr-cache" in argv, False)
+
+    argv = _run_refresh_in_process(["--max-prs", "7", "--pr-cache", "/tmp/c.json.gz"])
+    check("refresh passes --max-prs on when set", argv[argv.index("--max-prs") + 1], "7")
+    check("refresh passes --pr-cache on", argv[argv.index("--pr-cache") + 1], "/tmp/c.json.gz")
+
+    argv = _run_refresh_in_process(["--max-prs", "0"])
+    check("refresh passes --max-prs 0 on", argv[argv.index("--max-prs") + 1], "0")
