@@ -10,6 +10,7 @@ import os
 import time
 from abc import ABC, abstractmethod
 from pathlib import Path
+from urllib.parse import urlparse
 
 DEFAULT_TRIG = Path(__file__).resolve().parent.parent / "out" / "graph.trig"
 DEFAULT_PARTS_DIR = Path(__file__).resolve().parent.parent / "out" / "parts"
@@ -141,9 +142,12 @@ class StardogRunStore(Store):
     WAKE_SECONDS = 300
     REQUEST_SECONDS = 120  # above the 60 s an endpoint holds a request while it starts
 
-    def __init__(self, api_token: str, db: str, console: str = "https://console.stardog.run",
-                 endpoint: str | None = None, dataset: str | None = None):
+    def __init__(self, api_token: str | None = None, db: str = "", console: str = "https://console.stardog.run",
+                 endpoint: str | None = None, dataset: str | None = None,
+                 address: str | None = None, user: str | None = None, password: str | None = None):
         import requests
+        if not db:
+            raise ValueError("StardogRunStore: db is required")
         self._session = requests.Session()
         self._console = console.rstrip("/")
         self._api_token = api_token
@@ -152,6 +156,13 @@ class StardogRunStore(Store):
         self._bearer: str | None = None
         self._minted: float = 0.0
         self._url: str | None = None
+        self._basic: tuple[str, str] | None = None
+        if address and user and password:  # password mode: straight to the query address, no console
+            self._basic = (user, password)
+            self._url = address.rstrip("/")
+            return
+        if not api_token:
+            raise RuntimeError("Stardog Run: set KG_STARDOG_RUN_TOKEN (or the endpoint, user and password)")
         rows = self._console_call("GET", "/api/cli/endpoints")
         if endpoint:
             rows = [r for r in rows if endpoint in (r["name"], r["target"], r["address"])]
@@ -193,14 +204,29 @@ class StardogRunStore(Store):
         return resp.json()
 
     def request(self, method: str, path: str, data=None, headers: dict | None = None, **kwargs):
+        import requests
         deadline = time.monotonic() + self.WAKE_SECONDS
-        renewed = False
+        renewed = self._basic is not None  # password mode: a 401 has no token to renew
         while True:
-            token = self._token()
-            resp = self._session.request(
-                method, f"{self._url}{path}", data=data,
-                headers={**(headers or {}), "Authorization": f"Bearer {token}"},
-                timeout=self.REQUEST_SECONDS, **kwargs)
+            if self._basic is not None:
+                # a sleeping endpoint holds the first request, so a timeout or a dropped
+                # connection is tried again until the wake window is over
+                try:
+                    resp = self._session.request(
+                        method, f"{self._url}{path}", data=data, headers=headers or {}, auth=self._basic,
+                        timeout=max(1, min(self.REQUEST_SECONDS, deadline - time.monotonic())), **kwargs)
+                except (requests.Timeout, requests.ConnectionError) as e:
+                    if time.monotonic() + 5 > deadline:
+                        raise RuntimeError(f"Stardog Run {method} {path}: {type(e).__name__} "
+                                           "until the wake window was over") from None
+                    time.sleep(5)
+                    continue
+            else:
+                token = self._token()
+                resp = self._session.request(
+                    method, f"{self._url}{path}", data=data,
+                    headers={**(headers or {}), "Authorization": f"Bearer {token}"},
+                    timeout=self.REQUEST_SECONDS, **kwargs)
             if resp.status_code == 401 and not renewed:
                 self._token(renew=True)
                 renewed = True
@@ -246,8 +272,20 @@ def get_store() -> Store:
             password=os.environ.get("KG_STARDOG_PASSWORD", "admin"),
         )
     if backend == "stardog_run":
+        address, user, password = (os.environ.get(k, "").strip() for k in
+                                   ("KG_STARDOG_ENDPOINT", "KG_STARDOG_USER", "KG_STARDOG_PASSWORD"))
+        if address and user and password:
+            parsed = urlparse(address)
+            if not address.startswith("https://") or parsed.username or parsed.password:
+                raise RuntimeError("KG_STARDOG_ENDPOINT must be an https:// address without credentials "
+                                   "when KG_BACKEND=stardog_run")
+            return StardogRunStore(
+                db=os.environ["KG_STARDOG_DB"],
+                dataset=os.environ.get("KG_STARDOG_DATASET"),
+                address=address, user=user, password=password,
+            )
         return StardogRunStore(
-            api_token=os.environ["KG_STARDOG_RUN_TOKEN"],
+            api_token=os.environ.get("KG_STARDOG_RUN_TOKEN"),
             db=os.environ["KG_STARDOG_DB"],
             console=os.environ.get("KG_STARDOG_RUN_CONSOLE", "https://console.stardog.run"),
             endpoint=os.environ.get("KG_STARDOG_RUN_ENDPOINT"),
