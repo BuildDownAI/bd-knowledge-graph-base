@@ -6,6 +6,7 @@ Run: PYTHONPATH=. ./.venv/bin/python -m pytest tests/test_stardog_run_store.py -
 """
 from __future__ import annotations
 
+import base64
 import collections
 import json as _json
 import os
@@ -16,6 +17,7 @@ from unittest.mock import patch
 from urllib.parse import parse_qs
 
 import pytest
+import requests
 
 from kg_query.store import StardogRunStore, get_store
 
@@ -53,6 +55,7 @@ class _FakeServer:
     def __init__(self):
         self._routes: dict[str, collections.deque] = {}
         self._calls: list[tuple[str, str, bytes]] = []
+        self._auth: list[str | None] = []
         self._lock = threading.Lock()
 
         srv = self
@@ -66,6 +69,7 @@ class _FakeServer:
                 key = f"{self.command} {self.path}"
                 with srv._lock:
                     srv._calls.append((self.command, self.path, body))
+                    srv._auth.append(self.headers.get("Authorization"))
                     q = srv._routes.get(key)
                     entry = q.popleft() if q else None
 
@@ -582,6 +586,169 @@ def test_kg_neighbors_returns_edges():
 
     assert result["count"] > 0
     assert result["edges"][0]["neighbor"] == "http://example.org/neighbor"
+
+
+# ---------------------------------------------------------------------------
+# Tests: password mode (KGB-70)
+# ---------------------------------------------------------------------------
+
+_PW = "S3CRET-PW-4242"
+_BASIC = "Basic " + base64.b64encode(f"alice:{_PW}".encode()).decode()
+
+
+def _pw_store(srv, **kw):
+    return StardogRunStore(db="db", address=srv.url + "/", user="alice", password=_PW, **kw)
+
+
+def test_password_mode_basic_auth_no_console():
+    with _FakeServer() as srv:
+        srv.add("POST", "/db/query", 200, _empty_sparql_result())
+        store = _pw_store(srv)
+        assert store.select("ASK {}") == []
+        assert srv.call_count("GET", "/api/cli/endpoints") == 0
+        assert srv.call_count("POST", "/api/token") == 0
+        assert srv.call_count("POST", "/db/query") == 1
+        assert srv._auth == [_BASIC]
+
+
+def test_password_mode_dataset_param():
+    with _FakeServer() as srv:
+        srv.add("POST", "/db/query", 200, _empty_sparql_result())
+        srv.add("POST", "/db/query", 200, _empty_sparql_result())
+        _pw_store(srv, dataset="tag:stardog:api:context:all").select("q")
+        assert "default-graph-uri" in parse_qs(srv.last_body("POST", "/db/query").decode())
+        _pw_store(srv).select("q")
+        assert "default-graph-uri" not in parse_qs(srv.last_body("POST", "/db/query").decode())
+
+
+def test_password_mode_401_raises_at_once():
+    with _FakeServer() as srv:
+        srv.add("POST", "/db/query", 401, b"denied")
+        srv.add("POST", "/db/query", 200, _empty_sparql_result())
+        with pytest.raises(RuntimeError) as ei:
+            _pw_store(srv).select("q")
+        assert srv.call_count("POST", "/db/query") == 1
+        assert _PW not in str(ei.value)
+
+
+def test_password_mode_503_retry_after():
+    with _FakeServer() as srv:
+        srv.add("POST", "/db/query", 503, b"", {"Retry-After": "7"})
+        srv.add("POST", "/db/query", 200, _empty_sparql_result())
+        ft = FakeTime()
+        with patch("kg_query.store.time", ft):
+            _pw_store(srv).select("q")
+        assert ft.sleep_calls == [7]
+        assert srv.call_count("POST", "/db/query") == 2
+
+
+def test_password_mode_timeout_retried_then_succeeds():
+    with _FakeServer() as srv:
+        srv.add("POST", "/db/query", 200, _empty_sparql_result())
+        store = _pw_store(srv)
+        real = store._session.request
+        calls = []
+
+        def flaky(*a, **kw):
+            calls.append(kw.get("timeout"))
+            if len(calls) == 1:
+                raise requests.Timeout("timed out")
+            return real(*a, **kw)
+
+        store._session.request = flaky  # type: ignore[method-assign]
+        ft = FakeTime()
+        with patch("kg_query.store.time", ft):
+            assert store.select("q") == []
+        assert len(calls) == 2
+        assert ft.sleep_calls == [5]
+
+
+def test_password_mode_connection_error_until_deadline():
+    with _FakeServer() as srv:
+        store = _pw_store(srv)
+
+        def boom(*a, **kw):
+            raise requests.ConnectionError(f"failed for {_PW}")
+
+        store._session.request = boom  # type: ignore[method-assign]
+        ft = FakeTime([0.0, 0.0, 0.0, 0.0, 400.0, 400.0])
+        with patch("kg_query.store.time", ft):
+            with pytest.raises(RuntimeError) as ei:
+                store.select("q")
+        assert ft.sleep_calls == [5]
+        assert _PW not in str(ei.value)
+        assert _PW not in repr(store)
+
+
+def test_token_mode_timeout_not_retried():
+    with _FakeServer() as srv:
+        srv.add("GET", "/api/cli/endpoints", 200, _endpoints(srv.url))
+        srv.add("POST", "/api/token", 200, _token_body(srv.url))
+        store = StardogRunStore(api_token="t", db="ns/ep", console=srv.url)
+        calls = []
+
+        def boom(*a, **kw):
+            calls.append(1)
+            raise requests.Timeout("t")
+
+        store._session.request = boom  # type: ignore[method-assign]
+        with pytest.raises(requests.Timeout):
+            store.select("q")
+        assert len(calls) == 1
+
+
+def test_missing_token_raises_runtime_error():
+    with pytest.raises(RuntimeError, match="KG_STARDOG_RUN_TOKEN"):
+        StardogRunStore(db="db")
+    with pytest.raises(RuntimeError, match="KG_STARDOG_RUN_TOKEN"):
+        StardogRunStore(db="db", address="https://x", user="u", password="")
+
+
+_PW_ENV = {
+    "KG_BACKEND": "stardog_run", "KG_STARDOG_DB": "db", "KG_STARDOG_RUN_TOKEN": "tok",
+    "KG_STARDOG_ENDPOINT": " https://ep.example/ ", "KG_STARDOG_USER": " alice ",
+    "KG_STARDOG_PASSWORD": _PW,
+}
+
+
+def test_get_store_password_mode_ignores_token():
+    with patch.dict(os.environ, _PW_ENV):
+        with patch("kg_query.store.StardogRunStore") as cls:
+            get_store()
+    cls.assert_called_once_with(db="db", dataset=None, address="https://ep.example/",
+                                user="alice", password=_PW)
+
+
+@pytest.mark.parametrize("missing", ["KG_STARDOG_ENDPOINT", "KG_STARDOG_USER", "KG_STARDOG_PASSWORD"])
+@pytest.mark.parametrize("value", [None, "   "])
+def test_get_store_partial_values_use_token_mode(missing, value):
+    env = dict(_PW_ENV)
+    if value is None:
+        del env[missing]
+    else:
+        env[missing] = value
+    with patch.dict(os.environ, env, clear=True):
+        with patch("kg_query.store.StardogRunStore") as cls:
+            get_store()
+    assert cls.call_args.kwargs["api_token"] == "tok"
+    assert "password" not in cls.call_args.kwargs
+
+
+def test_get_store_http_endpoint_raises_without_password():
+    env = {**_PW_ENV, "KG_STARDOG_ENDPOINT": "http://ep.example"}
+    with patch.dict(os.environ, env):
+        with pytest.raises(RuntimeError) as ei:
+            get_store()
+    assert "KG_STARDOG_ENDPOINT" in str(ei.value)
+    assert _PW not in str(ei.value)
+
+
+def test_get_store_endpoint_with_credentials_raises():
+    env = {**_PW_ENV, "KG_STARDOG_ENDPOINT": f"https://bob:{_PW}@ep.example"}
+    with patch.dict(os.environ, env):
+        with pytest.raises(RuntimeError) as ei:
+            get_store()
+    assert _PW not in str(ei.value)
 
 
 # ---------------------------------------------------------------------------
