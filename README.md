@@ -178,15 +178,28 @@ serverless endpoint instead of a local graph file.
 | Variable | Meaning |
 | -- | -- |
 | `KG_BACKEND=stardog_run` | Selects this store |
-| `KG_STARDOG_RUN_TOKEN` | Run API token. Required |
-| `KG_STARDOG_DB` | Database name. Required |
+| `KG_STARDOG_RUN_TOKEN` | Run API token. Required in token mode; a missing token raises a `RuntimeError`. Not read in password mode |
+| `KG_STARDOG_ENDPOINT` | Query address of the endpoint, must start with `https://`. Password mode only |
+| `KG_STARDOG_USER` | Stardog user. Password mode only |
+| `KG_STARDOG_PASSWORD` | Password of that user. Password mode only |
+| `KG_STARDOG_DB` | Database name. Required in both modes |
 | `KG_STARDOG_RUN_ENDPOINT` | Endpoint name. Optional; necessary only if the token lists more than one endpoint |
-| `KG_STARDOG_DATASET` | IRI sent as `default-graph-uri`. Optional; not set means the database default graph |
+| `KG_STARDOG_DATASET` | IRI sent as `default-graph-uri`. Optional, both modes; not set means the database default graph |
 | `KG_STARDOG_RUN_CONSOLE` | Console URL. Optional; default `https://console.stardog.run` |
 
-**Billing and wake:** Every query request to Stardog Run is billed. An inactive endpoint wakes
-on the first token-exchange request (`POST /api/token`) and may take up to 2 minutes; the store
-retries that call for up to 5 minutes before raising.
+**Sign-in mode:** When `KG_STARDOG_ENDPOINT`, `KG_STARDOG_USER` and `KG_STARDOG_PASSWORD` are
+all set and not empty (after white space is stripped), the store is in password mode: it sends
+HTTP basic authentication straight to the query address, makes no console call and does not read
+`KG_STARDOG_RUN_TOKEN`. A user with a role on one database reaches only that database and needs no
+console access. Otherwise the store is in token mode. These three variable names also configure
+`KG_BACKEND=stardog`; under `stardog_run` they mean the Run query address and its credentials.
+`KG_STARDOG_DATASET=tag:stardog:api:context:all` reads every named graph of the database.
+
+**Billing and wake:** Every query request to Stardog Run is billed. In token mode an inactive
+endpoint wakes on the first token-exchange request (`POST /api/token`) and may take up to 2
+minutes; the store retries that call for up to 5 minutes before raising. In password mode the
+first query wakes the endpoint: the endpoint holds that request without an answer, and the store
+retries a timeout or a connection error for up to 5 minutes before raising.
 
 **Dataset alias:** For a Knowledge Graph installed via the Stardog catalog, the database default
 graph is empty. Set `KG_STARDOG_DATASET` to the alias graph, for example
